@@ -24,9 +24,6 @@ on:
         type: boolean
         default: false
 
-env:
-  REGISTRY: ghcr.io
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !inputs.release_version }}
@@ -100,56 +97,67 @@ jobs:
       matrix:
         include:
           - image_name: eclipse-temurin
+            flavour: runtime
             context: images/java/eclipse-temurin
             dockerfile: images/java/eclipse-temurin/Dockerfile.java21
             tag_prefix: 21-jre-jammy
             publish_latest: false
           - image_name: eclipse-temurin
+            flavour: runtime
             context: images/java/eclipse-temurin
             dockerfile: images/java/eclipse-temurin/Dockerfile.java25
             tag_prefix: 25-jre-jammy
             publish_latest: true
           - image_name: distroless-java
+            flavour: runtime
             context: images/java/distroless
             dockerfile: images/java/distroless/Dockerfile.java21
             tag_prefix: 21-jre
             publish_latest: false
           - image_name: distroless-java
+            flavour: runtime
             context: images/java/distroless
             dockerfile: images/java/distroless/Dockerfile.java25
             tag_prefix: 25-jre
             publish_latest: true
           - image_name: node
+            flavour: build
             context: images/node/alpine
             dockerfile: images/node/alpine/Dockerfile
             tag_prefix: 24-alpine
             publish_latest: false
           - image_name: node
+            flavour: build
             context: images/node/alpine
             dockerfile: images/node/alpine/Dockerfile.node26
             tag_prefix: 26-alpine
             publish_latest: false
           - image_name: node
+            flavour: runtime
             context: images/node/alpine-runtime
             dockerfile: images/node/alpine-runtime/Dockerfile
             tag_prefix: 24-alpine-runtime
             publish_latest: true
           - image_name: node
+            flavour: runtime
             context: images/node/alpine-runtime
             dockerfile: images/node/alpine-runtime/Dockerfile.node26
             tag_prefix: 26-alpine-runtime
             publish_latest: false
           - image_name: distroless-node
+            flavour: runtime
             context: images/node/distroless
             dockerfile: images/node/distroless/Dockerfile
             tag_prefix: '24'
             publish_latest: true
           - image_name: distroless-node
+            flavour: runtime
             context: images/node/distroless
             dockerfile: images/node/distroless/Dockerfile.node26
             tag_prefix: '26'
             publish_latest: false
           - image_name: python
+            flavour: build
             context: images/python/alpine
             dockerfile: images/python/alpine/Dockerfile
             tag_prefix: python3.13-alpine
