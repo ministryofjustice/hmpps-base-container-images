@@ -1,4 +1,5 @@
 name: Build Base Container Images
+run-name: ${{ inputs.release_version && format('Release images v{0} ({1})', inputs.release_version, inputs.release_request) || format('Build images {0}', github.ref_name) }}
 
 on:
   push:
@@ -9,14 +10,88 @@ on:
     # Rebuild daily at 5 AM UTC (weekdays only)
     - cron: '0 5 * * 1-5'
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: Existing release version to build or resume (without v)
+        type: string
+        default: ''
+      release_request:
+        description: Release dispatch correlation identifier
+        type: string
+        default: ''
+      release_dry_run:
+        description: Build locally without publishing (for release wiring verification)
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !inputs.release_version }}
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: npm ci --ignore-scripts
+      - run: python -m pip install -r requirements-test.txt
+      - run: python -m pytest -q --hosts=local:// tests/test_build_workflow.py
+      - run: npm test
+      - name: Validate release dry-run request
+        env:
+          DRY_RUN: ${{ inputs.release_dry_run }}
+          VERSION: ${{ inputs.release_version }}
+        run: |
+          if [[ "$DRY_RUN" == "true" && -n "$VERSION" ]]; then
+            echo "::error::Dry runs must not request an existing release version"
+            exit 1
+          fi
+
+  release-context:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.context.outputs.version }}
+      sha: ${{ steps.context.outputs.sha }}
+      digests: ${{ steps.context.outputs.digests }}
+    steps:
+      - name: Validate version publication gate
+        env:
+          ENABLED: ${{ vars.ENABLE_IMAGE_RELEASES }}
+        run: |
+          if [[ "$ENABLED" != "true" ]]; then
+            echo "::error::Enable versioned publication only after the authenticated dry run"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - id: context
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: node scripts/release-images.mjs context
+
   build-scan-push:
     name: Build-Scan-Push
+    needs: [validate, release-context]
+    if: ${{ always() && needs.validate.result == 'success' && (needs.release-context.result == 'success' || (needs.release-context.result == 'skipped' && inputs.release_version == '')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -94,12 +169,44 @@ jobs:
     uses: ./.github/workflows/build-docker-image.yml
     with:
       image_name: ${{ matrix.image_name }}
-      flavour: ${{ matrix.flavour }}
       context: ${{ matrix.context }}
       dockerfile: ${{ matrix.dockerfile }}
       tag_prefix: ${{ matrix.tag_prefix }}
       publish_latest: ${{ matrix.publish_latest }}
       registry: ghcr.io
+      release_version: ${{ needs.release-context.outputs.version || '' }}
+      source_ref: ${{ needs.release-context.outputs.sha || github.sha }}
+      release_digest: ${{ fromJSON(needs.release-context.outputs.digests || '{}')[format('{0}-{1}', matrix.image_name, matrix.tag_prefix)] || '' }}
+      dry_run: ${{ inputs.release_dry_run || false }}
     secrets:
       HMPPS_SNYK_API_KEY: ${{ secrets.HMPPS_SNYK_API_KEY }}
       HMPPS_SRE_SLACK_BOT_TOKEN: ${{ secrets.HMPPS_SRE_SLACK_BOT_TOKEN }}
+
+  promote-release:
+    needs: [build-scan-push, release-context]
+    if: ${{ success() && needs.release-context.result == 'success' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: image-release-promotion
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.release-context.outputs.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: release-image-*
+          path: .release-records
+          merge-multiple: true
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.release-context.outputs.version }}
+        run: node scripts/release-images.mjs promote
