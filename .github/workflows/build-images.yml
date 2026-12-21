@@ -1,4 +1,5 @@
 name: Build Base Container Images
+run-name: ${{ inputs.release_version && format('Release images v{0} ({1})', inputs.release_version, inputs.release_request) || format('Build images {0}', github.ref_name) }}
 
 on:
   push:
@@ -9,21 +10,91 @@ on:
     # Rebuild daily at 5 AM UTC (weekdays only)
     - cron: '0 5 * * 1-5'
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: Existing release version to build or resume (without v)
+        type: string
+        default: ''
+      release_request:
+        description: Release dispatch correlation identifier
+        type: string
+        default: ''
+      release_dry_run:
+        description: Build locally without publishing (for release wiring verification)
+        type: boolean
+        default: false
 
 env:
   REGISTRY: ghcr.io
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !inputs.release_version }}
 
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: npm ci --ignore-scripts
+      - run: python -m pip install -r requirements-test.txt
+      - run: python -m pytest -q --hosts=local:// tests/test_build_workflow.py
+      - run: npm test
+      - name: Validate release dry-run request
+        env:
+          DRY_RUN: ${{ inputs.release_dry_run }}
+          VERSION: ${{ inputs.release_version }}
+        run: |
+          if [[ "$DRY_RUN" == "true" && -n "$VERSION" ]]; then
+            echo "::error::Dry runs must not request an existing release version"
+            exit 1
+          fi
+
+  release-context:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.context.outputs.version }}
+      sha: ${{ steps.context.outputs.sha }}
+      digests: ${{ steps.context.outputs.digests }}
+    steps:
+      - name: Validate version publication gate
+        env:
+          ENABLED: ${{ vars.ENABLE_IMAGE_RELEASES }}
+        run: |
+          if [[ "$ENABLED" != "true" ]]; then
+            echo "::error::Enable versioned publication only after the authenticated dry run"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - id: context
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: node scripts/release-images.mjs context
+
   build-scan-push:
     name: Build-Scan-Push
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      SNYK_TOKEN: ${{ secrets.HMPPS_SNYK_API_KEY }}
+    needs: [validate, release-context]
+    if: ${{ always() && needs.validate.result == 'success' && (needs.release-context.result == 'success' || (needs.release-context.result == 'skipped' && inputs.release_version == '')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -71,12 +142,12 @@ jobs:
           - image_name: distroless-node
             context: images/node/distroless
             dockerfile: images/node/distroless/Dockerfile
-            tag_prefix: 24
+            tag_prefix: '24'
             publish_latest: true
           - image_name: distroless-node
             context: images/node/distroless
             dockerfile: images/node/distroless/Dockerfile.node26
-            tag_prefix: 26
+            tag_prefix: '26'
             publish_latest: false
           - image_name: python
             context: images/python/alpine
@@ -87,92 +158,47 @@ jobs:
       contents: read
       packages: write
       security-events: write
-    
+    uses: ./.github/workflows/build-docker-image.yml
+    with:
+      image_name: ${{ matrix.image_name }}
+      context: ${{ matrix.context }}
+      dockerfile: ${{ matrix.dockerfile }}
+      tag_prefix: ${{ matrix.tag_prefix }}
+      publish_latest: ${{ matrix.publish_latest }}
+      registry: ghcr.io
+      release_version: ${{ needs.release-context.outputs.version || '' }}
+      source_ref: ${{ needs.release-context.outputs.sha || github.sha }}
+      release_digest: ${{ fromJSON(needs.release-context.outputs.digests || '{}')[format('{0}-{1}', matrix.image_name, matrix.tag_prefix)] || '' }}
+      dry_run: ${{ inputs.release_dry_run || false }}
+    secrets:
+      HMPPS_SNYK_API_KEY: ${{ secrets.HMPPS_SNYK_API_KEY }}
+      HMPPS_SRE_SLACK_BOT_TOKEN: ${{ secrets.HMPPS_SRE_SLACK_BOT_TOKEN }}
+
+  promote-release:
+    needs: [build-scan-push, release-context]
+    if: ${{ success() && needs.release-context.result == 'success' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: image-release-promotion
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
     steps:
-      - name: Check out the repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/hmpps-${{ matrix.image_name }}
-          flavor: |
-            latest=false
-          tags: |
-            # Prefix dynamic tags with the variant to prevent overwrites between matrix entries
-            type=schedule,pattern={{date 'YYYYMMDD'}},prefix=${{ matrix.tag_prefix }}-
-            type=ref,event=branch,prefix=${{ matrix.tag_prefix }}-
-            type=ref,event=tag,prefix=${{ matrix.tag_prefix }}-
-            type=ref,event=pr,prefix=${{ matrix.tag_prefix }}-
-            type=sha,prefix=${{ matrix.tag_prefix }}-
-            type=raw,value=${{ matrix.tag_prefix }}
-            type=raw,value=latest,enable=${{ matrix.publish_latest }}
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+          ref: ${{ needs.release-context.outputs.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push container image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          context: ./${{ matrix.context }}
-          file: ./${{ matrix.dockerfile }}
-          # main/scheduled builds publish multi-arch images; PR builds stay amd64-only
-          # so the image can be loaded locally on the amd64 GitHub runner for Snyk scanning.
-          platforms: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'schedule') && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-          pull: true
-          push: ${{ github.ref == 'refs/heads/main' || github.event_name == 'schedule' }}
-          load: ${{ !(github.ref == 'refs/heads/main' || github.event_name == 'schedule') }}
-          # main/scheduled builds use metadata-action tags and push to GHCR.
-          # PR builds use a local-only snyk-scan:* tag (not pushed) for container scanning.
-          tags: ${{ (github.ref == 'refs/heads/main' || github.event_name == 'schedule') && steps.meta.outputs.tags || format('snyk-scan:{0}-{1}', matrix.image_name, matrix.tag_prefix) }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          no-cache-filters: security-upgrades
-
-      - name: Resolve image reference for Snyk scan
-        id: snyk_image
-        run: |
-          # Scan the pushed GHCR tag on main/schedule; otherwise scan the local PR image tag.
-          if [[ "${{ github.ref }}" == "refs/heads/main" || "${{ github.event_name }}" == "schedule" ]]; then
-            echo "image_ref=${{ env.REGISTRY }}/${{ github.repository_owner }}/hmpps-${{ matrix.image_name }}:${{ matrix.tag_prefix }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "image_ref=snyk-scan:${{ matrix.image_name }}-${{ matrix.tag_prefix }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Snyk scan
-        id: snyk-scan
-        uses: ministryofjustice/hmpps-github-shared-actions/.github/actions/snyk-scan@v1
-        with:
-          subproject: ${{ matrix.dockerfile }}
-          severity: high
-          scan_type: image
-          location: '.'
-          snyk_policy_path: ''
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          snyk_token: ${{ secrets.HMPPS_SNYK_API_KEY }}
-          image_ref: ${{ steps.snyk_image.outputs.image_ref }}
-
-      - name: Snyk slack notification
-        uses: ministryofjustice/hmpps-github-shared-actions/.github/actions/slack_snyk_scan_notification@v1
-        if: (failure() || steps.snyk-scan.outcome == 'failure' || fromJSON(steps.snyk-scan.outputs.results_count || '0') > 0) && (vars.SECURITY_ALERTS_SLACK_CHANNEL_ID || 'NO_SLACK') != 'NO_SLACK'
-        with:
-          title: 'Snyk'
-          warningOnly: ${{ steps.snyk-scan.outputs.sarif_upload_outcome == 'success' }}
-          channel_id: ${{ vars.SECURITY_ALERTS_SLACK_CHANNEL_ID || 'NO_SLACK' }}
-          SLACK_BOT_TOKEN: ${{ secrets.HMPPS_SRE_SLACK_BOT_TOKEN }}
-          subproject: ''
-          scan_context: image-${{ github.ref_name }}
-          image_ref: ${{ steps.snyk_image.outputs.image_ref }}
-          summary: ${{ steps.snyk-scan.outputs.summary }}
+          pattern: release-image-*
+          path: .release-records
+          merge-multiple: true
+      - env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.release-context.outputs.version }}
+        run: node scripts/release-images.mjs promote

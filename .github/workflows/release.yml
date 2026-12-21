@@ -1,0 +1,88 @@
+name: Release Container Images
+
+on:
+  workflow_run:
+    workflows: [Build Base Container Images]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview version and verify authentication without publishing
+        type: boolean
+        default: true
+      resume_version:
+        description: Resume an existing release (without v); requires dry_run=false
+        type: string
+        default: ''
+
+concurrency:
+  group: semantic-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       vars.ENABLE_IMAGE_RELEASES == 'true' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: write
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - name: Validate publication request
+        env:
+          ENABLED: ${{ vars.ENABLE_IMAGE_RELEASES }}
+          EVENT: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RESUME: ${{ inputs.resume_version }}
+        run: |
+          if [[ "$EVENT" != "workflow_dispatch" || "$DRY_RUN" != "true" ]]; then
+            if [[ "$ENABLED" != "true" ]]; then
+              echo "::error::Enable versioned publication only after the authenticated dry run"
+              exit 1
+            fi
+          elif [[ -n "$RESUME" ]]; then
+            echo "::error::Recovery requires dry_run=false"
+            exit 1
+          fi
+      - name: Verify main and incomplete-release state
+        if: inputs.resume_version == ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release-images.mjs preflight
+      - name: Preview or publish release
+        if: inputs.resume_version == ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ "$EVENT" == "workflow_dispatch" && "$DRY_RUN" == "true" ]]; then
+            npm run release:dry-run
+          else
+            npm run release
+          fi
+      - name: Resume existing version
+        if: inputs.resume_version != ''
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.resume_version }}
+        run: node scripts/release-images.mjs dispatch "$RELEASE_VERSION"
